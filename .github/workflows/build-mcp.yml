@@ -1,0 +1,59 @@
+name: Build MCP server (1 file)
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-mcp.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: flowgraph-extension/mcp-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Cai va build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Gop thanh 1 file
+        run: |
+          mkdir -p /tmp/mcp/server
+          npx --yes esbuild@0.24.0 dist/index.js --bundle --platform=node --format=esm --target=node18 --outfile=/tmp/mcp/server/index.mjs --banner:js="import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);"
+          ls -la /tmp/mcp/server
+
+      - name: Thu chay (initialize + tools/list)
+        run: |
+          cd /tmp/mcp/server
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' > req.txt
+          (cat req.txt; sleep 4) | MCP_HTTP_PORT=3999 timeout 10 node index.mjs --transport stdio > resp.txt 2> err.txt || true
+          head -c 600 resp.txt; echo; echo '--- stderr'; head -c 800 err.txt
+          grep -q '"tools"' resp.txt
+          node -e "const l=require('fs').readFileSync('resp.txt','utf8').split('\n').filter(Boolean).map(JSON.parse);const t=l.find(x=>x.id===2);console.log('So tool:',t.result.tools.length)" > tools.txt
+          cat tools.txt
+          rm req.txt resp.txt err.txt
+
+      - name: Day sang nhanh mcp-build
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan mcp-build
+          git rm -rf --cached . > /dev/null
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -r /tmp/mcp/. .
+          git add -f .
+          git commit -m "MCP server 1 file $(date -u +%F)"
+          git push -f origin mcp-build

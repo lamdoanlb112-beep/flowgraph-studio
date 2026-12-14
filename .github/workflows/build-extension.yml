@@ -26,6 +26,15 @@ jobs:
       - name: Cai thu vien
         run: npm ci
 
+      - name: Cai va build MCP server
+        working-directory: flowgraph-extension/mcp-server
+        run: |
+          npm ci
+          npm run build
+
+      - name: Chuan bi watermark engine
+        run: node scripts/copy-watermark-assets.mjs
+
       - name: Build
         run: npm run build
 

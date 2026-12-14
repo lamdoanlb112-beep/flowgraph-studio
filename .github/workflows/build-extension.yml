@@ -1,0 +1,45 @@
+name: Build extension cho Chrome
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-extension.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: flowgraph-extension
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Cai thu vien
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Day ban build sang nhanh extension-build
+        run: |
+          test -f dist/manifest.json
+          cp -r dist /tmp/dist
+          cd "$GITHUB_WORKSPACE"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan extension-build
+          git rm -rf --cached . > /dev/null
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -r /tmp/dist/. .
+          git add -f .
+          git commit -m "Ban build extension $(date -u +%F)"
+          git push -f origin extension-build

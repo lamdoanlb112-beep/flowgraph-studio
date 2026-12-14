@@ -1,0 +1,1795 @@
+// FlowGraph content script — runs inside matching labs.google/fx/* tabs.
+// Responsibilities:
+//  - FLOWGRAPH_PING_FLOW: report url / projectId (from /project/{uuid}/ path) / title
+//  - GET_FX_SESSION: fetch labs.google/fx/api/auth/session with page cookies; relay
+//    user info (non-secret) + OAuth access token to the service worker ONLY.
+//  - FLOWGRAPH_GENERATE_RECAPTCHA: run the page's own reCAPTCHA Enterprise widget
+//    (sitekey is Flow's — the same mechanism the real UI uses). No bypass.
+//  - RESOLVE_MEDIA_URL: follow the media 307 redirect with page cookies to a
+//    signed CDN URL. The signed URL is returned transiently and never persisted.
+//
+// Security: token/signed URLs are relayed to the service worker, never surfaced
+// to the React UI, never stored in chrome.storage or written to any log.
+
+(() => {
+  // Load-once guard: the SW may executeScript this file repeatedly; stacking copies
+  // duplicated every handler and page watcher. An instance orphaned by an extension
+  // reload has no runtime id, so a fresh one may still load.
+  const loadedBridge = window.__flowgraphBridgeLoaded;
+  if (loadedBridge && typeof loadedBridge.alive === 'function' && loadedBridge.alive()) return;
+  window.__flowgraphBridgeLoaded = { alive: () => { try { return Boolean(chrome.runtime?.id); } catch { return false; } } };
+
+  const getProjectId = () => {
+    const match = location.pathname.match(/\/project\/([0-9a-f-]{36})/i);
+    return match?.[1] ?? null;
+  };
+
+  async function fetchFlowSession() {
+    // The legacy labs.google session endpoint is cross-origin from flow.google.com
+    // (CORS-blocked, console error on every probe). Only read it on labs.google.
+    if (location.hostname !== 'labs.google') {
+      return { ok: false, message: 'labs.google session is not readable from ' + location.hostname };
+    }
+    const response = await fetch('https://labs.google/fx/api/auth/session', { method: 'GET', credentials: 'include' });
+    if (!response.ok) return { ok: false, message: `Session fetch failed: HTTP ${response.status}` };
+    const data = await response.json();
+    return {
+      ok: true,
+      token: data.access_token,
+      user: { name: data.user?.name, email: data.user?.email },
+      expiresAt: data.expires,
+    };
+  }
+
+  // The Flow composer has a Radix model picker with two modes: Image
+  // ("Nano Banana 2") for Text-to-Image and Video ("Video · …") for
+  // Image-to-Video. The chip does NOT auto-switch based on the selected
+  // upstream media, so we must select the correct mode per generation kind.
+  async function setComposerMode(kind) {
+    const VIDEO_KINDS = new Set(['i2v', 't2v', 'extend', 'interpolation', 'reference', 'upscale']);
+    const wantVideo = VIDEO_KINDS.has(kind);
+    const readChip = () => {
+      const chip = findModelChip();
+      if (!chip) return null;
+      const t = (chip.innerText || '').replace(/\s+/g, ' ').trim();
+      const isVideo = t.includes('Video') || t.includes('Veo') || t.includes('Omni');
+      return { isVideo, text: t };
+    };
+    const cur = readChip();
+    if (!cur) return { ok: false, reason: 'no-model-chip' };
+    if (cur && cur.isVideo === wantVideo) return { ok: true, text: cur.text };
+
+    const opened = await openComposerSettings();
+    if (!opened.ok) return { ok: false, reason: 'mode-menu-not-found', detail: opened.message };
+    // Legacy Radix used [role=tab]; the new Angular UI exposes the mode
+    // options as Material radios ([role=radio]) with text like
+    // "image Hình ảnh" / "videocam Video".
+    const tabs = Array.from(opened.menu.querySelectorAll('button, [role="tab"], [role="radio"], .mat-button-toggle-button'));
+    const tab = tabs.find((candidate) => {
+      const text = normalizeSettingText(candidate.innerText).toLowerCase();
+      return wantVideo ? (text.includes('video') || text.includes('videocam')) : (text.includes('hình ảnh') || text.includes('image'));
+    });
+    if (!tab) {
+      await closeOpenMenus();
+      return { ok: false, reason: 'mode-tab-not-found', tabs: tabs.map((t) => (t.innerText || '').trim().slice(0, 40)) };
+    }
+    // clickMenuItemLike already dispatches one complete semantic click. Calling
+    // tab.click() again can toggle Angular Material radios twice (IMAGE→VIDEO→IMAGE)
+    // and makes writeMode retry forever from the original modality.
+    clickMenuItemLike(tab);
+    let after = readChip();
+    for (let attempt = 0; attempt < 25 && after?.isVideo !== wantVideo; attempt += 1) {
+      await syncSleep(60);
+      after = readChip();
+    }
+    await closeOpenMenus();
+    const ok = after?.isVideo === wantVideo;
+    return { ok, text: (after?.text || ''), wantVideo };
+  }
+
+  // Removed legacy fallback: async function generateViaUi (generation uses verified CDP / BATCH_RPC in service-worker.ts).
+
+  // ---------------------------------------------------------------------------
+  // Realtime Studio <-> Flow sync
+  // The service worker is only a relay. This script owns safe DOM reads/writes,
+  // emits normalized Flow events, and suppresses its own write echoes locally.
+  // ---------------------------------------------------------------------------
+  const SYNC_WRITE_TYPES = new Set([
+    'FLOWGRAPH_SYNC_SET_PROMPT',
+    'FLOWGRAPH_SYNC_SET_MODE',
+    'FLOWGRAPH_SYNC_SET_ASPECT_RATIO',
+    'FLOWGRAPH_SYNC_SET_BATCH',
+    'FLOWGRAPH_SYNC_SET_BATCH_COUNT',
+    'FLOWGRAPH_SYNC_SET_SEED',
+    'FLOWGRAPH_SYNC_SET_RESOLUTION',
+    'FLOWGRAPH_SYNC_BIND_MEDIA',
+    'FLOWGRAPH_SYNC_START_FRAME',
+    'FLOWGRAPH_SYNC_END_FRAME',
+    'FLOWGRAPH_SYNC_REFERENCE_MEDIA',
+    'FLOWGRAPH_SYNC_CANCEL',
+  ]);
+
+  const syncState = {
+    active: false,
+    projectId: null,
+    mode: null,
+    model: null,
+    prompt: null,
+    aspectRatio: null,
+    durationSeconds: null,
+    targetResolution: null,
+    startImage: null,
+    endImage: null,
+    referenceMedia: [],
+    uiVerified: false,
+    instanceId: crypto.randomUUID(),
+    sequence: 0,
+    lastEventAt: 0,
+    lastEventSignature: '',
+    lastAppliedPrompt: null,
+  };
+  const echoSuppression = new Map();
+  const generationWatch = { startedAt: 0, baseline: new Set() };
+  let trustedStartImageUntil = 0;
+  let trustedEndImageUntil = 0;
+  let trustedReferenceMediaUntil = 0;
+
+  const syncSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const valueSignature = (value) => JSON.stringify(value ?? null);
+
+  function suppressEcho(field, value) {
+    const signature = valueSignature(value);
+    echoSuppression.set(field, signature);
+    setTimeout(() => {
+      if (echoSuppression.get(field) === signature) echoSuppression.delete(field);
+    }, 8_000);
+  }
+
+  function shouldSuppressEcho(field, value) {
+    const expected = echoSuppression.get(field);
+    if (expected === undefined) return false;
+    if (expected !== valueSignature(value)) return false;
+    echoSuppression.delete(field);
+    return true;
+  }
+
+  function sendSyncNotification(type, payload) {
+    try {
+      chrome.runtime.sendMessage(
+        { type, requestId: `content:${crypto.randomUUID()}`, payload }
+      ).catch(() => {
+        // Extension context can be inactive; ignore silently
+      });
+    } catch {
+      // Extension context can disappear during reload; the next event retries.
+    }
+  }
+
+  function nextSyncEvent(field, value, userInitiated = false) {
+    const signature = `${field}:${valueSignature(value)}`;
+    const now = Date.now();
+    if (signature === syncState.lastEventSignature && now - syncState.lastEventAt < 20) return null;
+    syncState.lastEventAt = now;
+    syncState.lastEventSignature = signature;
+    syncState.sequence += 1;
+    const originEventId = `flow-${syncState.instanceId}-${field}-${syncState.sequence}`;
+    return {
+      syncId: originEventId,
+      timestamp: new Date(now).toISOString(),
+      source: 'GOOGLE_FLOW',
+      projectId: syncState.projectId,
+      field,
+      value,
+      sequence: syncState.sequence,
+      originEventId,
+      sourceInstanceId: syncState.instanceId,
+      userInitiated,
+    };
+  }
+
+  function emitFlowChange(field, value, options = {}) {
+    if (!syncState.active || !syncState.projectId) return;
+    if (shouldSuppressEcho(field, value)) return;
+    const event = nextSyncEvent(field, value, options.userInitiated === true);
+    if (event) sendSyncNotification('FLOWGRAPH_SYNC_EVENT', event);
+  }
+
+  function emitSyncState() {
+    if (!syncState.active || !syncState.projectId) return;
+    const snapshot = readComposerSnapshot();
+    sendSyncNotification('FLOWGRAPH_SYNC_STATE', {
+      projectId: snapshot.projectId,
+      mode: snapshot.mode,
+      model: snapshot.model,
+      prompt: snapshot.prompt,
+      aspectRatio: snapshot.aspectRatio,
+      durationSeconds: snapshot.durationSeconds,
+      targetResolution: snapshot.targetResolution,
+      startImage: snapshot.startImage,
+      endImage: snapshot.endImage,
+      referenceMedia: snapshot.referenceMedia,
+      uiVerified: snapshot.uiVerified,
+    });
+  }
+
+  function modelFromMenuItem(item) {
+    const icon = item.querySelector('i.google-symbols');
+    const iconText = icon ? normalizeSettingText(icon.textContent) : '';
+    let text = normalizeSettingText(item.innerText);
+    if (iconText && text.toLowerCase().startsWith(iconText.toLowerCase())) {
+      text = text.slice(iconText.length).trim();
+    }
+    const buttonText = normalizeSettingText(item.querySelector('button')?.innerText);
+    if (iconText && buttonText.toLowerCase().startsWith(iconText.toLowerCase())) {
+      return buttonText.slice(iconText.length).trim();
+    }
+    return text;
+  }
+
+  function isKnownFlowModel(value) {
+    return /^(Omni\b|Veo\b|Nano Banana\b)/.test(normalizeSettingText(value));
+  }
+
+  function startSettingsMenuListener() {
+    // VIDEO chips intentionally omit model and sometimes duration. Capture
+    // trusted menu choices at the semantic control while the menu still exists;
+    // the scoped DOM observer below remains the fallback for chip-backed fields.
+    document.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
+      const element = event.target instanceof Element
+        ? event.target.closest('[role="menuitem"], [role="tab"], button')
+        : null;
+      const menu = element?.closest('[role="menu"][data-state="open"]');
+      if (!element || !menu) return;
+      // Opening a submenu is not a setting change even when the trigger text is
+      // the currently selected model.
+      if (element.matches('[aria-haspopup="menu"]') || element.querySelector('[aria-haspopup="menu"]')) return;
+
+      const emitTrusted = (field, value) => {
+        emitFlowChange(field, value, { userInitiated: true });
+        suppressEcho(field, value);
+      };
+
+      const menuItem = element.closest('[role="menuitem"]');
+      if (menuItem) {
+        const model = modelFromMenuItem(menuItem);
+        const modelMenu = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+        const isModelSubmenu = modelMenu.some((candidate) => isKnownFlowModel(modelFromMenuItem(candidate)));
+        if (model && (isKnownFlowModel(model) || isModelSubmenu)) {
+          // Preserve an unrecognized provider label verbatim. Studio maps known
+          // registry aliases and deliberately keeps future provider labels raw
+          // instead of inventing a local model key.
+          emitTrusted('model', model);
+          return;
+        }
+      }
+
+      const text = normalizeSettingText(element.innerText);
+      if (/motion_blur|Tạo ảnh động|Animate/i.test(text)) {
+        trustedStartImageUntil = Date.now() + 5_000;
+        return;
+      }
+      const aspect = text.match(/\b(\d{1,2}:\d{1,2})\b/)?.[1];
+      if (aspect) {
+        emitTrusted('aspectRatio', aspect);
+        return;
+      }
+      const resolution = text.match(/\b(\d{3,4}p)\b/i)?.[1];
+      if (resolution) {
+        emitTrusted('targetResolution', resolution.toLowerCase());
+        return;
+      }
+      const duration = durationSecondsFromText(text);
+      if (duration !== null) {
+        emitTrusted('durationSeconds', duration);
+        return;
+      }
+      if (element.getAttribute('role') === 'tab' || element.getAttribute('role') === 'radio') {
+        if (/(?:^|\s)(?:Hình ảnh|Image)$/i.test(text)) emitTrusted('mode', 'IMAGE');
+        if (/(?:^|\s)Video$/i.test(text)) emitTrusted('mode', 'VIDEO');
+      }
+    }, true);
+  }
+
+  function startMediaDialogListener() {
+    let pendingSlot = null;
+    document.addEventListener('click', (event) => {
+      if (!event.isTrusted || !(event.target instanceof Element)) return;
+      const removeButton = event.target.closest('button');
+      if (removeButton?.querySelector('img, video, [data-media-id]')
+        && [...removeButton.querySelectorAll('i.google-symbols, .google-symbols')]
+          .some((icon) => normalizeSettingText(icon.textContent) === 'cancel')) {
+        trustedReferenceMediaUntil = Date.now() + 5_000;
+      }
+      const dialogTrigger = event.target.closest('[type="button"][aria-haspopup="dialog"]');
+      if (dialogTrigger) {
+        const text = normalizeSettingText(dialogTrigger.textContent);
+        if (/^(Kết thúc|End)$/i.test(text)) pendingSlot = 'endImage';
+        if (/^(Bắt đầu|Start)$/i.test(text)) pendingSlot = 'startImage';
+        if ([...dialogTrigger.querySelectorAll('i.google-symbols, .google-symbols')]
+          .some((icon) => normalizeSettingText(icon.textContent) === 'add_2')) {
+          pendingSlot = 'referenceMedia';
+        }
+        return;
+      }
+      const button = event.target.closest('button');
+      if (!button?.closest('[role="dialog"]')) return;
+      if (!/Thêm vào câu lệnh|Add to prompt/i.test(normalizeSettingText(button.innerText))) return;
+      if (pendingSlot === 'endImage') trustedEndImageUntil = Date.now() + 5_000;
+      if (pendingSlot === 'startImage') trustedStartImageUntil = Date.now() + 5_000;
+      if (pendingSlot === 'referenceMedia') trustedReferenceMediaUntil = Date.now() + 5_000;
+      pendingSlot = null;
+    }, true);
+  }
+
+  function mediaIdFromElement(element) {
+    const values = [
+      element.getAttribute?.('data-media-id'),
+      element.getAttribute?.('src'),
+      element.getAttribute?.('href'),
+      element.currentSrc,
+      element.src,
+      element.href,
+    ].filter(Boolean).map(String);
+    for (const value of values) {
+      const match = value.match(/getMediaUrlRedirect\?name=([0-9a-f-]{36})/i)
+        || value.match(/\/media\/([0-9a-f-]{36})/i)
+        || value.match(/^([0-9a-f-]{36})$/i);
+      if (match?.[1]) return match[1];
+    }
+    return null;
+  }
+
+  function readPageMedia() {
+    const media = new Map();
+    document.querySelectorAll('img, video, a, [data-media-id]').forEach((element) => {
+      const mediaId = mediaIdFromElement(element);
+      if (!mediaId || media.has(mediaId)) return;
+      media.set(mediaId, element.tagName === 'VIDEO' ? 'VIDEO' : 'IMAGE');
+    });
+    return media;
+  }
+
+  function startGenerationLifecycleListener() {
+    document.addEventListener('click', (event) => {
+      if (!event.isTrusted) return;
+      const button = event.target instanceof Element ? event.target.closest('button') : null;
+      if (!button) return;
+      const isGenerate = Array.from(button.querySelectorAll('i.google-symbols, .google-symbols'))
+        .some((icon) => normalizeSettingText(icon.textContent) === 'arrow_forward');
+      if (!isGenerate) return;
+      generationWatch.startedAt = Date.now();
+      generationWatch.baseline = new Set(readPageMedia().keys());
+      emitFlowChange('generationStatus', { status: 'STARTED' });
+    }, true);
+  }
+
+  function detectGenerationResult() {
+    if (!generationWatch.startedAt) return;
+    if (Date.now() - generationWatch.startedAt > 5 * 60 * 1000) {
+      generationWatch.startedAt = 0;
+      generationWatch.baseline.clear();
+      emitFlowChange('generationStatus', { status: 'TIMEOUT' });
+      return;
+    }
+    const current = readPageMedia();
+    const added = [...current.entries()].filter(([mediaId]) => !generationWatch.baseline.has(mediaId));
+    if (added.length !== 1) return;
+    const [[mediaId, type]] = added;
+    generationWatch.startedAt = 0;
+    generationWatch.baseline.clear();
+    emitFlowChange('resultMedia', { mediaId, type, status: 'COMPLETED' });
+  }
+
+  function findModelChip() {
+    const settingsBtn = document.querySelector('button.settings-trigger-button');
+    if (settingsBtn) return settingsBtn;
+    const candidateButtons = Array.from(document.querySelectorAll('button')).filter((b) => {
+      const text = (b.innerText || '').toLowerCase();
+      const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+      if (b.classList.contains('more-options-button') || aria.includes('khác') || aria.includes('more') || text === 'more_vert') {
+        return false;
+      }
+      return aria.includes('chọn nhóm mô hình') || 
+             aria.includes('model') || 
+             text.includes('veo') || 
+             text.includes('banana') || 
+             text.includes('omni') ||
+             text.includes('video ·');
+    });
+    return candidateButtons[0] || null;
+  }
+
+  function modeFromChip(chip) {
+    if (!chip) return null;
+    const text = normalizeSettingText(chip.innerText || '').toLowerCase();
+    if (text.includes('video') || text.includes('veo') || text.includes('omni')) return 'VIDEO';
+    if (text.includes('banana') || text.includes('image') || text.includes('hình ảnh') || text.includes('gem_pix') || text.includes('imagen')) return 'IMAGE';
+    return null;
+  }
+
+  function modelFromChip(_chip) {
+    // The collapsed composer chip only contains mode/scalars (for example
+    // "Video · 720p · 8 giây") and is NOT model identity. Reading it as a model
+    // was the source of false Omni/Veo reverse-sync values. Model identity is
+    // authoritative only while the real Settings model trigger is mounted.
+    const clean = (value) => normalizeSettingText(value)
+      .replace(/arrow_drop_down/gi, ' ')
+      .replace(/volume_up/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const roots = [
+      ...document.querySelectorAll('.cdk-overlay-pane'),
+      ...document.querySelectorAll('[role="menu"][data-state="open"]'),
+    ];
+    const settingsRoot = roots.find((root) => {
+      const buttons = Array.from(root.querySelectorAll('button'));
+      const hasModeControl = buttons.some((button) => /(?:^|\s)(?:Hình ảnh|Image|Video)$/i.test(clean(button.innerText)));
+      const hasModelTrigger = buttons.some((button) => button.getAttribute('aria-haspopup') === 'menu'
+        && /banana|veo|omni|imagen/i.test(clean(button.innerText)));
+      return hasModeControl && hasModelTrigger;
+    });
+    const modelBtn = settingsRoot && Array.from(settingsRoot.querySelectorAll('button')).find((button) =>
+      button.getAttribute('aria-haspopup') === 'menu'
+      && /banana|veo|omni|imagen/i.test(clean(button.innerText)));
+    const model = clean(modelBtn?.innerText);
+    return isKnownFlowModel(model) ? model : null;
+  }
+
+  function aspectRatioFromChip(chip) {
+    if (!chip) return null;
+    // 1. Check icon names (e.g. crop_16_9, crop_9_16, crop_square, crop_landscape, crop_portrait)
+    const icon = Array.from(chip.querySelectorAll('i.google-symbols, .google-symbols'))
+      .map((candidate) => normalizeSettingText(candidate.textContent))
+      .find((text) => /^crop_(?:\d+_\d+|free|square|landscape|portrait)$/i.test(text));
+    if (icon) {
+      const lower = icon.toLowerCase();
+      if (lower === 'crop_16_9') return '16:9';
+      if (lower === 'crop_9_16') return '9:16';
+      if (lower === 'crop_square') return '1:1';
+      if (lower === 'crop_landscape') return '4:3';
+      if (lower === 'crop_portrait') return '3:4';
+      if (lower === 'crop_free') return null;
+      return icon.replace(/^crop_/i, '').replace('_', ':');
+    }
+    // 2. Check innerText for explicit ratio (e.g. "16:9", "4:3", "1:1", "3:4", "9:16")
+    const match = normalizeSettingText(chip?.innerText).match(/\b(\d{1,2}:\d{1,2})\b/);
+    return match ? match[1] : null;
+  }
+
+  function batchFromChip(chip) {
+    const text = normalizeSettingText(chip?.innerText);
+    const match = text.match(/x([1-4])/i);
+    return match ? match[1] : null;
+  }
+
+  function durationSecondsFromText(value) {
+    const text = normalizeSettingText(value);
+    const match = text.match(/\b(\d+)\s*(?:s|sec(?:ond)?s?|giây|giay)\b/i);
+    return match ? Number(match[1]) : null;
+  }
+
+  function durationFromChip(chip) {
+    return durationSecondsFromText(chip?.innerText);
+  }
+
+  function resolutionFromChip(chip) {
+    return normalizeSettingText(chip?.innerText).match(/\b(\d{3,4}p)\b/i)?.[1]?.toLowerCase() ?? null;
+  }
+
+  function normalizeEditorText(value) {
+    return String(value ?? '').normalize('NFC').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  // The composer placeholder must never be treated as real prompt text.
+  // Legacy Slate marked it with data-slate-placeholder; the new Angular Flow
+  // UI uses a ProseMirror widget span (contenteditable="false").
+  function isPlaceholderNode(node) {
+    const parent = node?.parentElement;
+    if (!parent) return false;
+    return Boolean(
+      parent.closest('[data-slate-placeholder="true"]')
+      || parent.closest('.prosemirror-placeholder')
+      || parent.closest('.ProseMirror-widget')
+      || parent.closest('[contenteditable="false"]')
+    );
+  }
+
+  function findComposerEditor() {
+    return document.querySelector('[data-slate-editor="true"][contenteditable="true"], .ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"]');
+  }
+
+  function selectComposerText(editor) {
+    const selection = window.getSelection();
+    if (!selection) return false;
+
+    // Slate renders the visual placeholder inside the same editor/leaf. Select
+    // from the first real text node instead of selecting the non-editable
+    // placeholder; otherwise execCommand insertText can be swallowed.
+    let anchorNode = null;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) =>
+        isPlaceholderNode(node)
+          ? NodeFilter.FILTER_REJECT
+          : (node.nodeValue || '').length > 0
+            ? NodeFilter.FILTER_ACCEPT
+            : NodeFilter.FILTER_SKIP,
+    });
+    anchorNode = walker.nextNode();
+    const range = document.createRange();
+    if (anchorNode) {
+      range.setStart(anchorNode, 0);
+      range.setEnd(anchorNode, anchorNode.nodeValue.length);
+    } else {
+      // Empty editor: anchor at the first editable paragraph so insertText has
+      // a live selection. ProseMirror uses <p>, Slate uses data-slate-leaf.
+      const leaf = editor.querySelector('[data-slate-leaf="true"]')
+        || editor.querySelector('p')
+        || editor;
+      range.selectNodeContents(leaf);
+      range.collapse(true);
+    }
+    selection.removeAllRanges();
+    selection.addRange(range);
+    // Slate needs a second selectAll after anchoring inside the real leaf.
+    // Calling selectAll directly from the editor includes the non-editable
+    // placeholder and causes insertText to be swallowed.
+    document.execCommand('selectAll', false, null);
+    return selection.rangeCount > 0;
+  }
+
+  function readComposerText(editor) {
+    if (!editor) return '';
+    let text = '';
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) =>
+        isPlaceholderNode(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      text += node.nodeValue || '';
+    }
+    return text;
+  }
+
+  function mediaBindingFromSlot(root) {
+    if (!root) return null;
+    const mediaIds = new Set();
+    const elements = [root, ...root.querySelectorAll('img, video, [data-media-id]')];
+    elements.forEach((element) => {
+      const mediaId = mediaIdFromElement(element);
+      if (mediaId) mediaIds.add(mediaId);
+    });
+    return mediaIds.size === 1 ? { mediaId: [...mediaIds][0] } : null;
+  }
+
+  function mediaSlotsFromComposer(editor) {
+    if (!editor) return { startImage: null, endImage: null };
+    const editorRect = editor.getBoundingClientRect();
+    const swap = Array.from(document.querySelectorAll('button')).find((button) => {
+      const hasSwapIcon = Array.from(button.querySelectorAll('i.google-symbols, .google-symbols, i.material-icons'))
+        .some((icon) => normalizeSettingText(icon.textContent) === 'swap_horiz');
+      const rect = button.getBoundingClientRect();
+      return hasSwapIcon && Math.abs(rect.top - editorRect.top) < 180;
+    });
+    if (swap) {
+      return {
+        startImage: mediaBindingFromSlot(swap.previousElementSibling),
+        endImage: mediaBindingFromSlot(swap.nextElementSibling),
+      };
+    }
+    // A Components/Reference chip is also a small image near the editor. Never
+    // infer Start Frame spatially; without the semantic swap control the slot is
+    // ambiguous and must fail closed.
+    return { startImage: null, endImage: null };
+  }
+
+  function referenceMediaFromComposer(editor) {
+    if (!editor) return [];
+    const editorRect = editor.getBoundingClientRect();
+    const swap = Array.from(document.querySelectorAll('button')).find((button) =>
+      Array.from(button.querySelectorAll('i.google-symbols, .google-symbols, i.material-icons'))
+        .some((icon) => normalizeSettingText(icon.textContent) === 'swap_horiz'));
+    const frameRoots = [swap?.previousElementSibling, swap?.nextElementSibling].filter(Boolean);
+    const ids = Array.from(document.querySelectorAll('button'))
+      .filter((button) => Array.from(button.querySelectorAll('i.google-symbols, .google-symbols'))
+        .some((icon) => normalizeSettingText(icon.textContent) === 'cancel'))
+      .filter((button) => !frameRoots.some((root) => root.contains(button)))
+      .filter((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.width <= 90 && rect.height <= 90
+          && rect.bottom >= editorRect.top - 220 && rect.top <= editorRect.bottom + 80;
+      })
+      .map((button) => Array.from(button.querySelectorAll('img, video, [data-media-id]'))
+        .map((element) => mediaIdFromElement(element)).find(Boolean))
+      .filter(Boolean);
+    return [...new Set(ids)].map((mediaId) => ({ mediaId }));
+  }
+
+  function readComposerSnapshot() {
+    const editor = findComposerEditor();
+    const chip = findModelChip();
+    const projectId = getProjectId();
+    const mode = modeFromChip(chip);
+    const model = modelFromChip(chip);
+    const prompt = normalizeEditorText(readComposerText(editor));
+    const aspectRatio = aspectRatioFromChip(chip);
+    const durationSeconds = durationFromChip(chip);
+    const targetResolution = resolutionFromChip(chip);
+    const mediaSlots = mode === 'VIDEO' ? mediaSlotsFromComposer(editor) : { startImage: null, endImage: null };
+    const referenceMedia = mode === 'VIDEO' ? referenceMediaFromComposer(editor) : [];
+    return {
+      projectId,
+      editor,
+      chip,
+      mode,
+      model,
+      prompt,
+      aspectRatio,
+      durationSeconds,
+      targetResolution,
+      startImage: mediaSlots.startImage,
+      endImage: mediaSlots.endImage,
+      referenceMedia,
+      uiVerified: Boolean(projectId && editor && chip),
+    };
+  }
+
+
+  // Fail-closed T2V media cleanup. Does not touch the Gallery or delete provider assets.
+  function t2vVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const r=el.getBoundingClientRect();
+    return r.width>0 && r.height>0 && getComputedStyle(el).visibility!=='hidden';
+  }
+  function t2vIcon(el,name) {
+    return [...el.querySelectorAll('i.google-symbols, .google-symbols, i.material-icons')]
+      .some(i=>(i.textContent||'').trim()===name);
+  }
+  function t2vPicker() {
+    return [...document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')]
+      .filter(t2vVisible)
+      .find(el=>el.querySelector('flow-tile-container, .asset-item, img, video')) || null;
+  }
+  async function t2vClosePicker() {
+    for(let i=0;i<7;i++) {
+      const picker=t2vPicker();
+      if(!picker) return true;
+      const close=[...picker.querySelectorAll('button')].find(b=>{
+        const name=((b.getAttribute('aria-label')||'')+' '+(b.getAttribute('title')||'')).toLowerCase();
+        return t2vVisible(b) && (/\bclose\b|đóng|dismiss|thoát/.test(name)||t2vIcon(b,'close'));
+      });
+      if(close) close.click();
+      else {
+        picker.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
+        document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true,cancelable:true}));
+      }
+      await syncSleep(180);
+    }
+    return !t2vPicker();
+  }
+  function t2vFrameRoots(editor) {
+    const top=editor.getBoundingClientRect().top;
+    const swap=[...document.querySelectorAll('button')].find(b=>
+      t2vIcon(b,'swap_horiz') && Math.abs(b.getBoundingClientRect().top-top)<180);
+    return [swap?.previousElementSibling,swap?.nextElementSibling].filter(Boolean);
+  }
+  function t2vChips(editor) {
+    const er=editor.getBoundingClientRect(),frames=t2vFrameRoots(editor);
+    return [...document.querySelectorAll('button')].filter(b=>{
+      if(!t2vVisible(b)||frames.some(f=>f.contains(b))) return false;
+      if(b.closest('[role="dialog"], .cdk-overlay-pane, flow-tile-container, flow-video-tile')) return false;
+      const r=b.getBoundingClientRect();
+      return r.width<=90 && r.height<=90 && r.bottom>=er.top-220 && r.top<=er.bottom+80
+        && t2vIcon(b,'cancel') && !!b.querySelector('img, video, [data-media-id]');
+    });
+  }
+  function t2vInspect(projectId) {
+    if(!projectId||getProjectId()!==projectId) return {ok:false,code:'PROJECT_MISMATCH',message:'Wrong Flow project'};
+    const editor=findComposerEditor();
+    if(!editor||!t2vVisible(editor)) return {ok:false,code:'UI_NOT_READY',message:'Composer not ready'};
+    const roots=t2vFrameRoots(editor), chips=t2vChips(editor), slots=mediaSlotsFromComposer(editor);
+    const refs=referenceMediaFromComposer(editor), er=editor.getBoundingClientRect();
+    const frameCount=roots.filter(r=>r.querySelector('img, video, [data-media-id]')).length
+      + Number(Boolean(slots.startImage && roots.length===0))
+      + Number(Boolean(slots.endImage && roots.length===0));
+    const unknownCount=[...document.querySelectorAll('button img,button video,button [data-media-id]')].filter(m=>{
+      if(!t2vVisible(m) || m.closest('[role="dialog"], .cdk-overlay-pane, flow-tile-container, flow-video-tile')) return false;
+      if(roots.some(r=>r.contains(m))||chips.some(c=>c.contains(m))) return false;
+      const r=m.getBoundingClientRect();
+      return r.width<=100&&r.height<=100&&r.bottom>=er.top-220&&r.top<=er.bottom+80;
+    }).length;
+    const pickerOpen=!!t2vPicker();
+    const clean=!pickerOpen&&!frameCount&&!chips.length&&!refs.length&&!unknownCount;
+    return {ok:clean,code:clean?undefined:'PREFLIGHT_FAILED',message:clean?undefined:'Lingering composer media',
+      pickerOpen,frameCount,chipCount:chips.length,referenceCount:refs.length,unknownCount};
+  }
+  async function t2vCleanup(projectId,phase='all') {
+    if(!projectId||getProjectId()!==projectId) return {ok:false,code:'PROJECT_MISMATCH'};
+    if(phase==='verify') return t2vInspect(projectId);
+    if(phase!=='all'&&phase!=='pickerOnly') return {ok:false,code:'INVALID_INPUT'};
+    if(!await t2vClosePicker()) return {ok:false,code:'UI_NOT_READY',message:'Picker failed to close'};
+    if(phase==='pickerOnly') return {ok:true,pickerOpen:false};
+    for(let attempt=0;attempt<32;attempt++) {
+      if(getProjectId()!==projectId) return {ok:false,code:'PROJECT_MISMATCH'};
+      const editor=findComposerEditor();
+      if(!editor||!t2vVisible(editor)) return {ok:false,code:'UI_NOT_READY'};
+      const chips=t2vChips(editor);if(!chips.length)break;
+      chips[0].click();await syncSleep(220);
+      if(!await t2vClosePicker())return {ok:false,code:'UI_NOT_READY'};
+      const next=findComposerEditor();
+      if(!next||t2vChips(next).length>=chips.length)
+        return {ok:false,code:'PREFLIGHT_FAILED',message:'Reference chip did not detach'};
+    }
+    return t2vInspect(projectId);
+  }
+
+  async function writePrompt(value, originEventId) {
+    const editor = findComposerEditor();
+    if (!editor) return { ok: false, code: 'UI_NOT_READY', message: 'Flow prompt editor not found.' };
+    const requested = normalizeEditorText(value || '');
+    const current = normalizeEditorText(readComposerText(editor));
+    if (current === requested) {
+      suppressEcho('prompt', requested);
+      syncState.lastAppliedPrompt = requested;
+      emitSyncState();
+      return { ok: true, value: requested, originEventId };
+    }
+
+    suppressEcho('prompt', requested);
+    editor.focus();
+    if (!selectComposerText(editor)) {
+      echoSuppression.delete('prompt');
+      return { ok: false, code: 'UI_NOT_READY', message: 'Flow prompt text node not found.' };
+    }
+    document.execCommand('insertText', false, requested);
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    await syncSleep(150);
+    const applied = normalizeEditorText(readComposerText(editor));
+    if (applied !== requested) {
+      return { ok: false, code: 'UI_NOT_READY', message: 'Flow prompt editor did not commit the value.' };
+    }
+    syncState.lastAppliedPrompt = requested;
+    emitSyncState();
+    return { ok: true, value: requested, originEventId };
+  }
+
+
+  async function writeReferenceComponentMode(originEventId) {
+    await closeOpenMenus();
+    const opened = await openComposerSettings();
+    if (!opened.ok || !opened.menu) {
+      return { ok: false, code: 'UI_NOT_READY', message: opened.message || 'Flow settings menu did not open.', originEventId };
+    }
+    const tab = findSettingsTab(opened.menu, 'Thành phần') || findSettingsTab(opened.menu, 'Components');
+    if (!tab) {
+      await closeOpenMenus();
+      return { ok: false, code: 'NO_UI_COUNTERPART', message: 'Flow Components mode was not found in Settings.', originEventId };
+    }
+    // One semantic click only; clickMenuItemLike already includes the click.
+    clickMenuItemLike(tab);
+    await syncSleep(450);
+    await closeOpenMenus();
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const add = document.querySelector('button.add-menu-trigger')
+        || document.querySelector('button[aria-label="Thêm thành phần vào ô nhập câu lệnh"]')
+        || Array.from(document.querySelectorAll('button')).find((button) => {
+          const aria = normalizeSettingText(button.getAttribute('aria-label') || '');
+          const rect = button.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && aria.startsWith('Thêm thành phần');
+        });
+      if (add) return { ok: true, value: 'COMPONENTS', originEventId };
+      await syncSleep(150);
+    }
+    return { ok: false, code: 'UI_NOT_READY', message: 'Flow Components mode did not expose the add-component trigger.', originEventId };
+  }
+  async function writeMode(value, originEventId) {
+    if (value !== 'IMAGE' && value !== 'VIDEO') {
+      return { ok: false, code: 'INVALID_VALUE', message: 'Sync mode must be IMAGE or VIDEO.' };
+    }
+    const current = modeFromChip(findModelChip());
+    if (current === value) {
+      suppressEcho('mode', value);
+      syncState.mode = value;
+      emitSyncState();
+      return { ok: true, value, originEventId };
+    }
+    suppressEcho('mode', value);
+    let result = null;
+    let applied = current;
+    for (let attempt = 0; attempt < 3 && applied !== value; attempt += 1) {
+      await closeOpenMenus();
+      if (attempt > 0) await syncSleep(250);
+      result = await setComposerMode(value === 'VIDEO' ? 'i2v' : 't2i');
+      await syncSleep(200);
+      applied = modeFromChip(findModelChip());
+      if (applied === value) break;
+    }
+    if (applied !== value) {
+      // Ép chuyển mode bằng cách click trực tiếp vào nút radio trong DOM
+      const menuRes = await openComposerSettings();
+      if (menuRes.ok && menuRes.menu) {
+        const btns = Array.from(menuRes.menu.querySelectorAll('button, [role="tab"], [role="radio"], .mat-button-toggle-button'));
+        const targetBtn = btns.find((b) => {
+          const t = normalizeSettingText(b.innerText || '').toLowerCase();
+          return value === 'VIDEO' ? (t.includes('video') || t.includes('videocam')) : (t.includes('hình ảnh') || t.includes('image'));
+        });
+        if (targetBtn) {
+          // clickMenuItemLike already emits the click event with pointer geometry.
+          // A second targetBtn.click() can immediately toggle the radio back.
+          clickMenuItemLike(targetBtn);
+          await syncSleep(300);
+          applied = modeFromChip(findModelChip());
+        }
+        await closeOpenMenus();
+      }
+    }
+    if (applied !== value) {
+      return {
+        ok: false,
+        code: 'UI_NOT_READY',
+        message: `Could not switch Flow composer to ${value}.`,
+        detail: result,
+        applied,
+      };
+    }
+    syncState.mode = value;
+    emitSyncState();
+    return { ok: true, value, originEventId };
+  }
+
+  function normalizeSettingText(value) {
+    return (value ?? '').toString().replace(/\s+/g, ' ').trim();
+  }
+
+  // Composer settings overlay recognizer. In VIDEO/Components mode the settings
+  // pane no longer lists Image/Video tabs (live: "crop_free Khung hình
+  // chrome_extension Thành phần crop_16_9 16:9 ... Veo 3.1 - Fast ..."), while the
+  // stale media/asset picker overlay does contain "image Hình ảnh". Match the
+  // aspect-ratio glyphs too, and never accept the asset picker.
+  function isComposerSettingsMenuText(text) {
+    const value = (text ?? '').toString().normalize('NFC');
+    if (/drive_folder_upload|Tải nội dung nghe nhìn lên|Upload media|Tệp tải lên|Uploaded media/i.test(value)) return false;
+    return /crop_(?:16_9|9_16|free|square|portrait|landscape)|Hình ảnh|Video|image|videocam/i.test(value);
+  }
+
+  function findOpenMenus() {
+    // Legacy Radix menus expose [role=menu][data-state=open]; the new Angular
+    // Flow UI opens its composer settings inside a CDK overlay pane.
+    const radix = Array.from(document.querySelectorAll('[role="menu"][data-state="open"]'));
+    const cdk = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+    return [...radix, ...cdk];
+  }
+
+  function clickMenuItemLike(element) {
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const fire = (type) => {
+      const EventCtor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+      element.dispatchEvent(new EventCtor(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        pointerType: 'mouse',
+        button: 0,
+        view: window
+      }));
+    };
+    fire('pointerdown');
+    fire('mousedown');
+    fire('pointerup');
+    fire('mouseup');
+    // One semantic click only, preserving pointer coordinates for Angular/CDK.
+    // Using both a synthetic click and element.click() caused duplicate toggles;
+    // element.click() alone can lose the pointer geometry some Flow controls use.
+    fire('click');
+    try {
+      element.focus();
+    } catch {}
+  }
+
+  function findSettingsChip() {
+    const settingsBtn = document.querySelector('button.settings-trigger-button')
+      || Array.from(document.querySelectorAll('button')).find(b => b.classList.contains('settings-trigger-button') || b.querySelector('.settings-summary') || b.getAttribute('aria-label')?.includes('cài đặt') || b.getAttribute('aria-label')?.includes('Điều kiện kích hoạt cài đặt'));
+    if (settingsBtn) return settingsBtn;
+    return Array.from(document.querySelectorAll('button')).find((button) => {
+      const text = normalizeSettingText(button.innerText || '').toLowerCase();
+      const aria = (button.getAttribute('aria-label') || '').toLowerCase();
+      if (button.classList.contains('more-options-button') || aria.includes('khác') || aria.includes('more') || text === 'more_vert') {
+        return false;
+      }
+      const isTrigger = button.getAttribute('aria-haspopup') === 'menu'
+        || button.classList.contains('settings-trigger-button')
+        || aria.includes('cài đặt')
+        || aria.includes('settings');
+      return isTrigger || /video ·|nano banana|banana|crop_/.test(text);
+    });
+  }
+
+  async function closeOpenMenus() {
+    const hadOpenMenu = findOpenMenus().length > 0;
+    for (let attempt = 0; attempt < 4 && findOpenMenus().length > 0; attempt += 1) {
+      const deepest = findOpenMenus().at(-1);
+      const escInit = { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true };
+      deepest?.dispatchEvent(new KeyboardEvent('keydown', escInit));
+      document.activeElement?.dispatchEvent?.(new KeyboardEvent('keydown', escInit));
+      document.dispatchEvent(new KeyboardEvent('keydown', escInit));
+      await syncSleep(120);
+    }
+    if (findOpenMenus().length > 0) {
+      const backdrop = Array.from(document.querySelectorAll('.cdk-overlay-backdrop')).find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      if (backdrop) {
+        clickMenuItemLike(backdrop);
+        await syncSleep(200);
+      }
+    }
+    if (findOpenMenus().length > 0) {
+      const settingsStillOpen = findOpenMenus().some((menu) => isComposerSettingsMenuText(normalizeSettingText(menu.innerText)));
+      const chip = settingsStillOpen ? findSettingsChip() : null;
+      if (chip) {
+        clickMenuItemLike(chip);
+        await syncSleep(250);
+      }
+    }
+    return hadOpenMenu && findOpenMenus().length === 0;
+  }
+
+  async function openComposerSettings() {
+    const existingMenu = findOpenMenus()
+      .find((menu) => isComposerSettingsMenuText(normalizeSettingText(menu.innerText)));
+    if (existingMenu) {
+      return { ok: true, menu: existingMenu };
+    }
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      // Flow remounts the composer after model/scalar changes. Never retain a
+      // trigger element across retries; a detached Angular button accepts our
+      // synthetic events but cannot open the current CDK overlay.
+      const chip = findSettingsChip();
+      if (!chip || !chip.isConnected) {
+        await syncSleep(100);
+        continue;
+      }
+      // The composer can sit below the current viewport after Studio/background
+      // automation. Flow's Angular/CDK trigger may ignore a synthetic click on an
+      // off-screen element even though the element is still connected. Bring the
+      // live trigger into view before clicking so Duration/Components controls are
+      // discoverable consistently.
+      try {
+        chip.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      } catch {
+        chip.scrollIntoView?.({ block: 'center', inline: 'center' });
+      }
+      await syncSleep(80);
+      clickMenuItemLike(chip);
+
+      for (let waited = 0; waited < 1200; waited += 100) {
+        const menu = findOpenMenus()
+          .find((candidate) => isComposerSettingsMenuText(normalizeSettingText(candidate.innerText)));
+        if (menu) return { ok: true, menu };
+        await syncSleep(100);
+      }
+    }
+    const menu = findOpenMenus()
+      .find((candidate) => isComposerSettingsMenuText(normalizeSettingText(candidate.innerText)));
+    if (menu) return { ok: true, menu };
+    return findSettingsChip()
+      ? { ok: false, message: 'Flow settings menu did not open.' }
+      : { ok: false, message: 'Flow settings chip not found.' };
+  }
+
+  function findSettingsTab(menu, expected) {
+    const wanted = normalizeSettingText(expected).toLowerCase();
+    // Angular Flow uses buttons inside mat-button-toggle-group for aspect ratio and batch
+    return Array.from(menu.querySelectorAll('button, [role="tab"], [role="radio"], .mat-button-toggle-button')).find((tab) => {
+      const text = normalizeSettingText(tab.innerText || tab.textContent || '').toLowerCase();
+      const lines = text.split(/\s+/);
+      const aria = normalizeSettingText(tab.getAttribute('aria-label') || '').toLowerCase();
+      return (
+        text === wanted
+        || lines.includes(wanted)
+        || text.endsWith(` ${wanted}`)
+        || text.includes(wanted)
+        || aria === wanted
+        || aria.includes(wanted)
+      );
+    });
+  }
+
+  async function writeComposerSetting(field, value, tabText, readApplied, originEventId) {
+    if (readApplied() === value) {
+      suppressEcho(field, value);
+      emitSyncState();
+      return { ok: true, value, originEventId };
+    }
+
+    const opened = await openComposerSettings();
+    if (!opened.ok) {
+      return { ok: false, code: 'UI_NOT_READY', message: opened.message, originEventId };
+    }
+    suppressEcho(field, value);
+    const tab = findSettingsTab(opened.menu, tabText);
+    if (!tab) {
+      echoSuppression.delete(field);
+      await closeOpenMenus();
+      return {
+        ok: false,
+        code: (() => {
+          const texts = Array.from(opened.menu.querySelectorAll('button, [role="tab"], [role="radio"], .mat-button-toggle-button'))
+            .map((candidate) => normalizeSettingText(candidate.innerText));
+          const hasCounterpart = field === 'aspectRatio'
+            ? texts.some((text) => /\b\d{1,2}:\d{1,2}\b/.test(text))
+            : field === 'batchCount'
+              ? texts.some((text) => /\bx[1-4]\b/i.test(text))
+              : field === 'durationSeconds'
+                ? texts.some((text) => durationSecondsFromText(text) !== null)
+                : field === 'targetResolution'
+                  ? texts.some((text) => /\b\d{3,4}p\b/i.test(text))
+                  : false;
+          return hasCounterpart ? 'INVALID_VALUE' : 'NO_UI_COUNTERPART';
+        })(),
+        message: `Flow ${field} control "${tabText}" not found.`,
+        originEventId,
+      };
+    }
+    const fire = (type) => {
+      const EventCtor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+      tab.dispatchEvent(new EventCtor(type, { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0, view: window }));
+    };
+    fire('pointerdown');
+    fire('mousedown');
+    fire('pointerup');
+    fire('mouseup');
+    tab.click();
+    await syncSleep(500);
+
+    const applied = readApplied();
+    if (applied !== value) {
+      echoSuppression.delete(field);
+      await closeOpenMenus();
+      return {
+        ok: false,
+        code: 'UI_NOT_READY',
+        message: `Flow ${field} did not commit the value.`,
+        originEventId,
+      };
+    }
+    await closeOpenMenus();
+    emitSyncState();
+    return { ok: true, value, originEventId };
+  }
+
+  // Model switching (flowModelOptionMatchesRequested) runs exclusively via CDP bindRealtimeModel in service-worker.ts.
+
+  async function writeAspectRatio(value, originEventId) {
+    const requested = normalizeSettingText(value);
+    if (!/^\d{1,2}:\d{1,2}$/.test(requested)) {
+      return { ok: false, code: 'INVALID_VALUE', message: 'Aspect ratio must use NN:NN format.', originEventId };
+    }
+    const chip = findModelChip();
+    if (aspectRatioFromChip(chip) === requested) {
+      suppressEcho('aspectRatio', requested);
+      emitSyncState();
+      return { ok: true, value: requested, originEventId };
+    }
+
+    const opened = await openComposerSettings();
+    if (!opened.ok) {
+      return { ok: false, code: 'UI_NOT_READY', message: opened.message, originEventId };
+    }
+    suppressEcho('aspectRatio', requested);
+
+    // New Flow IMAGE-mode composer (live 2026-12-06): aspect ratio is a nested
+    // mat-menu trigger (aria-label "Tỷ lệ khung hình: 16:9", aria-haspopup=menu)
+    // that opens an .aspect-ratio-menu-panel of [role=menuitemradio] items
+    // ("16:9 Màn hình rộng", "9:16 Tin bài", ...). VIDEO mode still uses the
+    // legacy mat-button-toggle group handled below.
+    const nestedTrigger = findNestedAspectRatioTrigger(opened.menu);
+    if (nestedTrigger) {
+      return writeNestedAspectRatio(requested, opened.menu, originEventId);
+    }
+
+    // Find the toggle button specifically containing this ratio. Never treat a
+    // submenu trigger (aria-haspopup) as a ratio toggle.
+    const isLegacyRatioToggle = (b) => {
+      const popup = b.getAttribute('aria-haspopup');
+      if (popup && popup !== 'false') return false;
+      const text = normalizeSettingText(b.innerText || '').toLowerCase();
+      return text.split(/\s+/).includes(requested.toLowerCase()) || text.includes(requested.toLowerCase());
+    };
+    const btns = Array.from(opened.menu.querySelectorAll('button.mat-button-toggle-button, [role="radio"], button'));
+    const btn = btns.find(isLegacyRatioToggle);
+
+    if (!btn) {
+      echoSuppression.delete('aspectRatio');
+      await closeOpenMenus();
+      const hasCounterpart = btns.some((b) => /\b\d{1,2}:\d{1,2}\b/.test(normalizeSettingText(b.innerText || '')));
+      return {
+        ok: false,
+        code: hasCounterpart ? 'INVALID_VALUE' : 'NO_UI_COUNTERPART',
+        message: `Flow aspectRatio control "${requested}" not found.`,
+        originEventId,
+      };
+    }
+
+    let applied = null;
+    for (let clickAttempt = 0; clickAttempt < 2 && applied !== requested; clickAttempt += 1) {
+      if (clickAttempt > 0) {
+        const retryMenu = await openComposerSettings();
+        if (!retryMenu.ok) break;
+        const retryBtn = Array.from(retryMenu.menu.querySelectorAll('button.mat-button-toggle-button, [role="radio"], button')).find(isLegacyRatioToggle);
+        if (!retryBtn) break;
+        clickMenuItemLike(retryBtn);
+      } else {
+        clickMenuItemLike(btn);
+      }
+      // Poll briefly for Angular/Material to commit the selected toggle instead of
+      // failing on a single fixed 400ms read when the composer is still settling.
+      for (let tick = 0; tick < 6; tick += 1) {
+        await syncSleep(200);
+        const liveMenu = findOpenMenus().find((m) => isComposerSettingsMenuText(normalizeSettingText(m.innerText))) || opened.menu;
+        const appliedInMenu = selectedAspectRatioInMenu(liveMenu);
+        const appliedInChip = aspectRatioFromChip(findModelChip());
+        applied = appliedInMenu || appliedInChip;
+        if (applied === requested) break;
+      }
+    }
+    if (applied !== requested) {
+      echoSuppression.delete('aspectRatio');
+      await closeOpenMenus();
+      return { ok: false, code: 'UI_NOT_READY', message: 'Flow aspectRatio did not commit the value.', originEventId };
+    }
+    await closeOpenMenus();
+    emitSyncState();
+    return { ok: true, value: requested, originEventId };
+  }
+
+  // Read the aspect ratio currently selected inside an open Settings menu. The
+  // selected toggle is marked by Material's checked class or aria-checked/pressed;
+  // its label holds either an explicit "16:9" text or a crop_* ligature.
+  function selectedAspectRatioInMenu(menu) {
+    if (!menu) return null;
+    const toggles = Array.from(menu.querySelectorAll(
+      'button.mat-button-toggle-button, [role="radio"], .mat-button-toggle, button',
+    ));
+    const isSelected = (el) => {
+      const cls = (el.className || '').toString().toLowerCase();
+      return el.getAttribute('aria-checked') === 'true'
+        || el.getAttribute('aria-pressed') === 'true'
+        || cls.includes('mat-button-toggle-checked')
+        || cls.includes('selected')
+        || cls.includes('active')
+        || Boolean(el.closest('.mat-button-toggle-checked'));
+    };
+    for (const el of toggles) {
+      const text = normalizeSettingText(el.innerText || '');
+      if (!/\b\d{1,2}:\d{1,2}\b/.test(text) && !/crop_/i.test(text)) continue;
+      if (!isSelected(el)) continue;
+      const ratio = aspectRatioFromChip(el);
+      if (ratio) return ratio;
+    }
+    return null;
+  }
+
+  // ---- Nested aspect-ratio dropdown (new Flow IMAGE-mode composer) ----
+  const ASPECT_RATIO_TRIGGER_ARIA_RE = /t[ỷỉ]\s*lệ(?:\s*khung\s*hình)?|aspect\s*ratio/i;
+
+  function findNestedAspectRatioTrigger(menu) {
+    if (!menu) return null;
+    return Array.from(menu.querySelectorAll('[aria-haspopup]')).find((el) => {
+      const popup = el.getAttribute('aria-haspopup');
+      if (!popup || popup === 'false') return false;
+      const aria = (el.getAttribute('aria-label') || '').normalize('NFC');
+      const title = (el.getAttribute('title') || '').normalize('NFC');
+      if (ASPECT_RATIO_TRIGGER_ARIA_RE.test(`${aria} ${title}`)) return true;
+      const text = normalizeSettingText(el.innerText || el.textContent || '');
+      if (/banana|veo|omni|imagen|mô hình|model/i.test(`${aria} ${text}`)) return false;
+      const hasCropIcon = Array.from(el.querySelectorAll('i.google-symbols, .google-symbols, mat-icon'))
+        .some((i) => /^crop_/.test(normalizeSettingText(i.textContent).toLowerCase()));
+      return hasCropIcon || /(?:^|[^\d])(\d{1,2}:\d{1,2})(?!\d)/.test(text);
+    }) || null;
+  }
+
+  function aspectRatioFromNestedTrigger(trigger) {
+    if (!trigger) return null;
+    const aria = (trigger.getAttribute('aria-label') || '').normalize('NFC');
+    const fromAria = aria.match(/\b(\d{1,2}:\d{1,2})\b/);
+    if (fromAria) return fromAria[1];
+    const fromText = normalizeSettingText(trigger.innerText || trigger.textContent || '').match(/\b(\d{1,2}:\d{1,2})\b/);
+    return fromText ? fromText[1] : null;
+  }
+
+  // Only icons/text that name a ratio exactly; crop_landscape/crop_portrait are
+  // ambiguous in the new multi-ratio menu and must not veto the trigger value.
+  function strictAspectRatioFromChip(chip) {
+    if (!chip) return null;
+    const icon = Array.from(chip.querySelectorAll('i.google-symbols, .google-symbols, mat-icon'))
+      .map((candidate) => normalizeSettingText(candidate.textContent).toLowerCase())
+      .find((text) => /^crop_/.test(text));
+    if (icon === 'crop_16_9') return '16:9';
+    if (icon === 'crop_9_16') return '9:16';
+    if (icon === 'crop_square') return '1:1';
+    if (icon && /^crop_\d+_\d+$/.test(icon)) return icon.replace(/^crop_/, '').replace('_', ':');
+    const match = normalizeSettingText(chip.innerText || chip.textContent || '').match(/\b(\d{1,2}:\d{1,2})\b/);
+    return match ? match[1] : null;
+  }
+
+  function aspectRatioMenuItemValue(item) {
+    if (!item) return null;
+    const label = item.querySelector('.label');
+    const text = normalizeSettingText(label?.textContent || item.innerText || item.textContent || '');
+    const match = text.match(/(?:^|[^\d])(\d{1,2}:\d{1,2})(?!\d)/);
+    return match ? match[1] : null;
+  }
+
+  // Items of the live (not exiting) aspect-ratio submenu. Angular Material keeps a
+  // closed panel mounted with `mat-menu-panel-exit-animation` while the tab is in
+  // the background; its stale buttons must never be clicked.
+  function findAspectRatioMenuItems(settingsMenu) {
+    const panels = Array.from(document.querySelectorAll('.aspect-ratio-menu-panel, [role="menu"]'))
+      .filter((panel) => panel !== settingsMenu && !(settingsMenu && settingsMenu.contains(panel)))
+      .filter((panel) => !String(panel.className || '').includes('exit-animation'));
+    for (const panel of panels.reverse()) {
+      const items = Array.from(panel.querySelectorAll('[role="menuitemradio"]'))
+        .filter((item) => aspectRatioMenuItemValue(item));
+      if (items.length) return items;
+    }
+    return [];
+  }
+
+  function liveComposerSettingsMenu() {
+    return findOpenMenus().find((m) => isComposerSettingsMenuText(normalizeSettingText(m.innerText))) || null;
+  }
+
+  // Applied = the live nested trigger names the requested ratio, and the
+  // composer chip (when it names a ratio unambiguously) agrees.
+  function nestedAspectRatioApplied(requested) {
+    const trigger = findNestedAspectRatioTrigger(liveComposerSettingsMenu());
+    const fromTrigger = aspectRatioFromNestedTrigger(trigger);
+    const fromChip = strictAspectRatioFromChip(findModelChip());
+    if (fromTrigger && fromTrigger !== requested) return { ok: false, fromTrigger, fromChip };
+    if (fromChip && fromChip !== requested) return { ok: false, fromTrigger, fromChip };
+    return { ok: fromTrigger === requested || fromChip === requested, fromTrigger, fromChip };
+  }
+
+  async function writeNestedAspectRatio(requested, initialMenu, originEventId) {
+    let menu = initialMenu;
+    let applied = nestedAspectRatioApplied(requested);
+    for (let attempt = 0; attempt < 2 && !applied.ok; attempt += 1) {
+      if (attempt > 0) {
+        await closeOpenMenus();
+        const reopened = await openComposerSettings();
+        if (!reopened.ok) break;
+        menu = reopened.menu;
+      }
+      const trigger = findNestedAspectRatioTrigger(menu);
+      if (!trigger) break;
+      clickMenuItemLike(trigger);
+      let items = [];
+      for (let wait = 0; wait < 12 && items.length === 0; wait += 1) {
+        await syncSleep(100);
+        items = findAspectRatioMenuItems(menu);
+      }
+      if (items.length === 0) continue;
+      const item = items.find((candidate) => aspectRatioMenuItemValue(candidate) === requested);
+      if (!item) {
+        echoSuppression.delete('aspectRatio');
+        await closeOpenMenus();
+        return {
+          ok: false,
+          code: 'INVALID_VALUE',
+          message: `Flow aspectRatio control "${requested}" not found.`,
+          detail: { available: items.map(aspectRatioMenuItemValue) },
+          originEventId,
+        };
+      }
+      item.scrollIntoView?.({ block: 'center', inline: 'center' });
+      clickMenuItemLike(item);
+      for (let tick = 0; tick < 8; tick += 1) {
+        await syncSleep(150);
+        applied = nestedAspectRatioApplied(requested);
+        if (applied.ok) break;
+      }
+    }
+    if (!applied.ok) {
+      echoSuppression.delete('aspectRatio');
+      await closeOpenMenus();
+      return {
+        ok: false,
+        code: 'UI_NOT_READY',
+        message: 'Flow aspectRatio did not commit the value.',
+        detail: { applied: applied.fromTrigger || applied.fromChip || null },
+        originEventId,
+      };
+    }
+    await closeOpenMenus();
+    emitSyncState();
+    return { ok: true, value: requested, originEventId };
+  }
+
+  async function writeBatch(value, originEventId) {
+    const requested = String(value).replace(/^x/i, '').trim();
+    if (!/^[1-4]$/.test(requested)) {
+      return { ok: false, code: 'INVALID_VALUE', message: 'Batch must be 1, 2, 3, or 4.', originEventId };
+    }
+    const chip = findModelChip();
+    if (batchFromChip(chip) === requested) {
+      suppressEcho('batchCount', requested);
+      emitSyncState();
+      return { ok: true, value: requested, originEventId };
+    }
+
+    const opened = await openComposerSettings();
+    if (!opened.ok) {
+      return { ok: false, code: 'UI_NOT_READY', message: opened.message, originEventId };
+    }
+    suppressEcho('batchCount', requested);
+
+    const btns = Array.from(opened.menu.querySelectorAll('button.mat-button-toggle-button, [role="radio"], button'));
+    const btn = btns.find((b) => normalizeSettingText(b.innerText || '').toLowerCase() === `x${requested}`);
+
+    if (!btn) {
+      echoSuppression.delete('batchCount');
+      await closeOpenMenus();
+      const hasCounterpart = btns.some((b) => /\bx[1-4]\b/i.test(normalizeSettingText(b.innerText || '')));
+      return {
+        ok: false,
+        code: hasCounterpart ? 'INVALID_VALUE' : 'NO_UI_COUNTERPART',
+        message: `Flow batch control "x${requested}" not found.`,
+        originEventId,
+      };
+    }
+
+    let batchCommitted = false;
+    for (let clickAttempt = 0; clickAttempt < 2 && !batchCommitted; clickAttempt += 1) {
+      let targetBtn = btn;
+      if (clickAttempt > 0) {
+        const retryMenu = await openComposerSettings();
+        if (!retryMenu.ok) break;
+        targetBtn = Array.from(retryMenu.menu.querySelectorAll('button.mat-button-toggle-button, [role="radio"], button'))
+          .find((b) => normalizeSettingText(b.innerText || '').toLowerCase() === `x${requested}`);
+        if (!targetBtn) break;
+      }
+      clickMenuItemLike(targetBtn);
+      for (let tick = 0; tick < 6; tick += 1) {
+        await syncSleep(200);
+        const applied = batchFromChip(findModelChip());
+        const btnSelected = targetBtn.getAttribute('aria-pressed') === 'true'
+          || targetBtn.getAttribute('aria-checked') === 'true'
+          || targetBtn.classList.contains('mat-button-toggle-checked')
+          || Boolean(targetBtn.closest('.mat-button-toggle-checked'));
+        if (applied === requested || (requested === '1' && applied === null && btnSelected)) {
+          batchCommitted = true;
+          break;
+        }
+      }
+    }
+    if (!batchCommitted) {
+      echoSuppression.delete('batchCount');
+      await closeOpenMenus();
+      return { ok: false, code: 'UI_NOT_READY', message: 'Flow batch did not commit the value.', originEventId };
+    }
+    await closeOpenMenus();
+    emitSyncState();
+    return { ok: true, value: requested, originEventId };
+  }
+
+  // Duration switching (async function writeDuration() runs via CDP bindRealtimeDuration in service-worker.ts).
+
+  async function writeResolution(value, originEventId) {
+    const requested = normalizeSettingText(value).toLowerCase();
+    if (!/^\d{3,4}p$/.test(requested)) {
+      return { ok: false, code: 'INVALID_VALUE', message: 'Resolution must use 360p/720p format.', originEventId };
+    }
+    return writeComposerSetting(
+      'targetResolution',
+      requested,
+      requested,
+      () => resolutionFromChip(findModelChip()),
+      originEventId,
+    );
+  }
+
+  async function writeSeed(value, originEventId) {
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      return { ok: false, code: 'INVALID_VALUE', message: 'Seed must be an integer.', originEventId };
+    }
+    const requested = String(value);
+    const opened = await openComposerSettings();
+    if (!opened.ok) {
+      return { ok: false, code: 'UI_NOT_READY', message: opened.message, originEventId };
+    }
+    const labeled = (el) => {
+      const text = [
+        el.getAttribute('aria-label'),
+        el.getAttribute('name'),
+        el.getAttribute('placeholder'),
+        el.id,
+        el.getAttribute('autocomplete'),
+      ].filter(Boolean).join(' ').toLowerCase();
+      return /seed|hạt giống|hat giong/.test(text);
+    };
+    const inputs = Array.from(opened.menu.querySelectorAll('input, textarea, [contenteditable="true"]'));
+    const seedInput = inputs.find(labeled);
+    if (!seedInput) {
+      await closeOpenMenus();
+      return {
+        ok: false,
+        code: 'UI_NOT_READY',
+        message: 'Flow seed control is not available; refusing to spend credits with an unverified explicit seed.',
+        originEventId,
+      };
+    }
+    suppressEcho('seed', value);
+    seedInput.focus();
+    if ('value' in seedInput) {
+      const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+        || Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+      proto?.set?.call(seedInput, requested);
+      seedInput.dispatchEvent(new Event('input', { bubbles: true }));
+      seedInput.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      seedInput.textContent = requested;
+      seedInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await syncSleep(300);
+    const applied = 'value' in seedInput
+      ? String(seedInput.value || '').trim()
+      : String(seedInput.textContent || '').trim();
+    if (applied !== requested) {
+      echoSuppression.delete('seed');
+      await closeOpenMenus();
+      return {
+        ok: false,
+        code: 'UI_NOT_READY',
+        message: 'Flow seed did not commit the value.',
+        originEventId,
+      };
+    }
+    await closeOpenMenus();
+    emitSyncState();
+    return { ok: true, value, originEventId };
+  }
+
+  function unsupportedSettingsWrite(field, value, originEventId) {
+    return {
+      ok: false,
+      code: 'NO_UI_COUNTERPART',
+      message: `The safe realtime writer for ${field} is not installed yet.`,
+      field,
+      value,
+      originEventId,
+    };
+  }
+
+  async function handleSyncWrite(message) {
+    const payload = message?.payload ?? {};
+    const originEventId = payload.originEventId;
+    const projectId = getProjectId();
+    if (!payload.projectId) {
+      return { ok: false, code: 'PROJECT_REQUIRED', message: 'Sync message has no projectId.', originEventId };
+    }
+    if (!projectId || payload.projectId !== projectId) {
+      return {
+        ok: false,
+        code: 'PROJECT_MISMATCH',
+        message: `Flow project ${projectId ?? 'none'} does not match sync project ${payload.projectId}.`,
+        originEventId,
+      };
+    }
+    switch (message.type) {
+      case 'FLOWGRAPH_SYNC_SET_PROMPT':
+        return writePrompt(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_SET_MODE':
+        return writeMode(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_SET_ASPECT_RATIO':
+        return writeAspectRatio(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_SET_BATCH':
+      case 'FLOWGRAPH_SYNC_SET_BATCH_COUNT':
+        return writeBatch(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_SET_SEED':
+        return writeSeed(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_SET_RESOLUTION':
+        return writeResolution(payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_BIND_MEDIA':
+      case 'FLOWGRAPH_SYNC_START_FRAME':
+      case 'FLOWGRAPH_SYNC_END_FRAME':
+      case 'FLOWGRAPH_SYNC_REFERENCE_MEDIA':
+        return unsupportedSettingsWrite('mediaBinding', payload.value, originEventId);
+      case 'FLOWGRAPH_SYNC_CANCEL':
+        return { ok: false, code: 'UNSUPPORTED_MESSAGE', message: 'Flow UI cancel is not part of realtime sync yet.' };
+      default:
+        return { ok: false, code: 'UNSUPPORTED_MESSAGE', message: `Unsupported sync write: ${message.type}` };
+    }
+  }
+
+  function startDomSyncObserver() {
+    let timer = null;
+    let trustedPromptTimer = null;
+    let trustedPromptPending = false;
+    let lastMode = syncState.mode;
+    let lastModel = syncState.model;
+    let lastPrompt = syncState.prompt;
+    let lastAspectRatio = syncState.aspectRatio;
+    let lastDurationSeconds = syncState.durationSeconds;
+    let lastTargetResolution = syncState.targetResolution;
+    let lastStartImage = syncState.startImage;
+    let lastEndImage = syncState.endImage;
+    let lastReferenceMedia = syncState.referenceMedia;
+    // Studio latches Generate on uiVerified, so a composer that disappears and
+    // comes back must be announced. Without this the change was only ever
+    // reported on a project switch, which left runs blocked after a download
+    // resolve parked the tab on /edit/<mediaId>.
+    let lastUiVerified = syncState.uiVerified;
+
+    const read = () => {
+      timer = null;
+      const snapshot = readComposerSnapshot();
+      detectGenerationResult();
+      const projectChanged = snapshot.projectId !== syncState.projectId;
+      syncState.active = Boolean(snapshot.projectId);
+      syncState.projectId = snapshot.projectId;
+      syncState.mode = snapshot.mode;
+      syncState.model = snapshot.model;
+      syncState.prompt = snapshot.prompt;
+      syncState.aspectRatio = snapshot.aspectRatio;
+      syncState.durationSeconds = snapshot.durationSeconds;
+      syncState.targetResolution = snapshot.targetResolution;
+      syncState.startImage = snapshot.startImage;
+      syncState.endImage = snapshot.endImage;
+      syncState.referenceMedia = snapshot.referenceMedia;
+      syncState.uiVerified = snapshot.uiVerified;
+
+      const rememberSnapshot = () => {
+        lastMode = snapshot.mode;
+        lastModel = snapshot.model;
+        lastPrompt = snapshot.prompt;
+        lastAspectRatio = snapshot.aspectRatio;
+        lastDurationSeconds = snapshot.durationSeconds;
+        lastTargetResolution = snapshot.targetResolution;
+        lastStartImage = snapshot.startImage;
+        lastEndImage = snapshot.endImage;
+        lastReferenceMedia = snapshot.referenceMedia;
+        lastUiVerified = snapshot.uiVerified;
+      };
+      if (projectChanged) {
+        rememberSnapshot();
+        emitSyncState();
+        return;
+      }
+      if (!syncState.active || !snapshot.projectId) {
+        rememberSnapshot();
+        return;
+      }
+      if (snapshot.mode !== lastMode) emitFlowChange('mode', snapshot.mode);
+      // Announce a composer that appeared or vanished (same project): Studio's
+      // Generate gate depends on it. rememberSnapshot() below records the new
+      // value, so this fires once per transition rather than every tick.
+      if (snapshot.uiVerified !== lastUiVerified) emitSyncState();
+      if (snapshot.model && snapshot.model !== lastModel) emitFlowChange('model', snapshot.model);
+      if (snapshot.prompt !== lastPrompt && !trustedPromptPending) emitFlowChange('prompt', snapshot.prompt);
+      if (snapshot.aspectRatio && snapshot.aspectRatio !== lastAspectRatio) emitFlowChange('aspectRatio', snapshot.aspectRatio);
+      if (snapshot.durationSeconds && snapshot.durationSeconds !== lastDurationSeconds) emitFlowChange('durationSeconds', snapshot.durationSeconds);
+      if (snapshot.targetResolution && snapshot.targetResolution !== lastTargetResolution) emitFlowChange('targetResolution', snapshot.targetResolution);
+      if (snapshot.startImage && valueSignature(snapshot.startImage) !== valueSignature(lastStartImage)) {
+        const userInitiated = Date.now() <= trustedStartImageUntil;
+        trustedStartImageUntil = 0;
+        emitFlowChange('startImage', snapshot.startImage, { userInitiated });
+      }
+      if (snapshot.endImage && valueSignature(snapshot.endImage) !== valueSignature(lastEndImage)) {
+        const userInitiated = Date.now() <= trustedEndImageUntil;
+        trustedEndImageUntil = 0;
+        emitFlowChange('endImage', snapshot.endImage, { userInitiated });
+      }
+      if (valueSignature(snapshot.referenceMedia) !== valueSignature(lastReferenceMedia)) {
+        const userInitiated = Date.now() <= trustedReferenceMediaUntil;
+        trustedReferenceMediaUntil = 0;
+        emitFlowChange('referenceMedia', snapshot.referenceMedia, { userInitiated });
+      }
+      rememberSnapshot();
+    };
+
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(read, 120);
+    };
+
+    new MutationObserver(schedule).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'aria-haspopup', 'data-state', 'data-media-id', 'src', 'href'],
+    });
+    const markTrustedPromptEdit = (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const editor = target?.closest('[data-slate-editor="true"][contenteditable="true"], [role="textbox"][contenteditable="true"]');
+      if (event.isTrusted && editor) {
+        trustedPromptPending = true;
+        if (trustedPromptTimer) clearTimeout(trustedPromptTimer);
+        trustedPromptTimer = setTimeout(() => {
+          trustedPromptTimer = null;
+          const prompt = readComposerSnapshot().prompt;
+          trustedPromptPending = false;
+          lastPrompt = prompt;
+          emitFlowChange('prompt', prompt, { userInitiated: true });
+        }, 250);
+      }
+    };
+    // Slate commits CDP/keyboard text through a trusted `beforeinput` event and
+    // may not dispatch `input`. Capture both paths so a real edit remains
+    // authoritative without trusting unrelated DOM mutations.
+    document.addEventListener('beforeinput', markTrustedPromptEdit, true);
+    document.addEventListener('input', (event) => {
+      markTrustedPromptEdit(event);
+      schedule();
+    }, true);
+    read();
+  }
+
+  function startSyncBridge() {
+    const snapshot = readComposerSnapshot();
+    syncState.active = Boolean(snapshot.projectId);
+    syncState.projectId = snapshot.projectId;
+    syncState.mode = snapshot.mode;
+    syncState.model = snapshot.model;
+    syncState.prompt = snapshot.prompt;
+    syncState.aspectRatio = snapshot.aspectRatio;
+    syncState.durationSeconds = snapshot.durationSeconds;
+    syncState.targetResolution = snapshot.targetResolution;
+    syncState.startImage = snapshot.startImage;
+    syncState.endImage = snapshot.endImage;
+    syncState.referenceMedia = snapshot.referenceMedia;
+    syncState.uiVerified = snapshot.uiVerified;
+    startDomSyncObserver();
+    emitSyncState();
+  }
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (_sender?.tab || (_sender?.id && chrome.runtime?.id && _sender.id !== chrome.runtime.id)) {
+      return false;
+    }
+    if (SYNC_WRITE_TYPES.has(message?.type)) {
+      void handleSyncWrite(message)
+        .then(sendResponse)
+        .catch((error) => sendResponse({ ok: false, message: error instanceof Error ? error.message : 'Sync write failed' }));
+      return true;
+    }
+    switch (message?.type) {
+      case 'FLOWGRAPH_INTERNAL_CLEAN_T2V_COMPOSER':
+        void t2vCleanup(message.projectId,message.phase||'all')
+          .then(sendResponse)
+          .catch(e=>sendResponse({ok:false,code:'PREFLIGHT_FAILED',message:String(e)}));
+        return true;
+      case 'FLOWGRAPH_INTERNAL_SET_COMPONENT_MODE':
+        void writeReferenceComponentMode(message?.originEventId)
+          .then(sendResponse)
+          .catch((error) => sendResponse({ ok: false, code: 'UI_NOT_READY', message: error instanceof Error ? error.message : 'Component mode switch failed' }));
+        return true;
+      case 'FLOWGRAPH_SYNC_SUPPRESS_ECHO':
+        if (typeof message.field === 'string') suppressEcho(message.field, message.value);
+        sendResponse({ ok: true });
+        return false;
+      case 'FLOWGRAPH_PING_FLOW':
+        sendResponse({
+          ok: true,
+          url: location.href,
+          projectId: getProjectId(),
+          title: document.title,
+        });
+        return false;
+      case 'GET_FX_SESSION':
+        void fetchFlowSession()
+          .then(sendResponse)
+          .catch((error) => sendResponse({ ok: false, message: error instanceof Error ? error.message : 'Session fetch failed' }));
+        return true;
+      default:
+        return false;
+    }
+  });
+
+  function startOnboardingAutoDismissListener() {
+    let lastSentAt = 0;
+    let debounceTimer = null;
+
+    const isDialogVisible = (el) => {
+      try {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      } catch {
+        return false;
+      }
+    };
+
+    const hasFlowOnboardingDialog = () => {
+      const candidates = Array.from(
+        document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], .mdc-dialog--open, mat-dialog-container'),
+      ).filter(isDialogVisible);
+      for (const dialog of candidates) {
+        if (dialog.querySelector('flow-toggles')) continue;
+        const text = (dialog.textContent || '').normalize('NFC').replace(/\s+/g, ' ').trim();
+        if (/(?:rights to this image|rights to use this image|quyền sử dụng hình ảnh này|delete project|xóa dự án|xoá dự án|permanently delete|xóa vĩnh viễn)/i.test(text)) {
+          continue;
+        }
+        const hasChangelogIframe = Array.from(dialog.querySelectorAll('iframe')).some((frame) => {
+          const src = frame.getAttribute('src') || '';
+          const title = (frame.getAttribute('title') || '').normalize('NFC');
+          const aria = (frame.getAttribute('aria-label') || '').normalize('NFC');
+          return /\/flow\/changelogs\/|gstatic\.com\/aitestkitchen\/website\/flow\/|nhật ký thay đổi|changelog|what['’]?s new|tính năng mới/i.test(`${src} ${title} ${aria}`);
+        });
+        if (hasChangelogIframe) return true;
+        const dialogAria = (dialog.getAttribute('aria-label') || '').normalize('NFC');
+        if (/(?:tính năng mới|nhật ký thay đổi|what['’]?s new|new in flow|welcome to flow|chào mừng|faster.*flow agent)/i.test(dialogAria)) {
+          return true;
+        }
+        const headings = Array.from(dialog.querySelectorAll('h1, h2, h3, [role="heading"]'));
+        if (headings.some((h) => /(?:tính năng mới|nhật ký thay đổi|what['’]?s new|new in flow|welcome to flow|chào mừng|faster.*flow agent)/i.test((h.textContent || '').normalize('NFC')))) {
+          return true;
+        }
+        const hasTextInput = Boolean(dialog.querySelector('textarea, [contenteditable="true"], input:not([type="radio"]):not([type="checkbox"])'));
+        if (!hasTextInput && Array.from(dialog.querySelectorAll('button, [role="button"]')).some((btn) => /^(?:bắt đầu|get started|got it|đã hiểu|xem tất cả nhật ký thay đổi|see all changelogs?|view all changelogs?)$/i.test((btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').normalize('NFC').replace(/\s+/g, ' ').trim()))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const notifyIfBlocked = () => {
+      try {
+        if (!chrome.runtime?.id) return false;
+      } catch {
+        return false;
+      }
+      if (!hasFlowOnboardingDialog()) return true;
+      const now = Date.now();
+      if (now - lastSentAt < 1200) return true;
+      lastSentAt = now;
+      try {
+        Promise.resolve(chrome.runtime?.sendMessage?.({ type: 'FLOWGRAPH_CONTENT_ONBOARDING_DETECTED' })).catch(() => {});
+      } catch {
+        // Ignore invalidated extension context
+      }
+      return true;
+    };
+
+    notifyIfBlocked();
+    if (document.body) {
+      setTimeout(notifyIfBlocked, 700);
+      setTimeout(notifyIfBlocked, 2000);
+    }
+
+    const root = document.documentElement;
+    if (typeof MutationObserver === 'function' && root) {
+      const observer = new MutationObserver(() => {
+        try {
+          if (!chrome.runtime?.id) {
+            observer.disconnect();
+            return;
+          }
+        } catch {
+          observer.disconnect();
+          return;
+        }
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          if (!notifyIfBlocked()) observer.disconnect();
+        }, 250);
+      });
+      observer.observe(root, { childList: true, subtree: true });
+    }
+  }
+
+  console.debug('[FlowGraph] Google Flow bridge ready');
+  startSyncBridge();
+  startSettingsMenuListener();
+  startMediaDialogListener();
+  startGenerationLifecycleListener();
+  startOnboardingAutoDismissListener();
+})();
